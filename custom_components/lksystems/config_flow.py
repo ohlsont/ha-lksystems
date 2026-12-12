@@ -1,9 +1,10 @@
 """Config flow for LK Systems integration."""
-
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, cast
+
+import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, OptionsFlow
@@ -11,20 +12,15 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
-
-from .const import CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL, DOMAIN
 
 # Import at the module level
-from .pylksystems import LKSystemsManager
+from .pylksystems import InvalidAuth, LKSystemsManager, RateLimited
+from .const import CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 # Define schemas outside of async functions
-# The update interval must be at least 1 minute; 0 would make the data
-# coordinator poll the LK cloud API in a tight loop.
 UPDATE_INTERVAL_VALIDATOR = vol.All(vol.Coerce(int), vol.Range(min=1))
-
 USER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_USERNAME): cv.string,
@@ -35,8 +31,24 @@ USER_SCHEMA = vol.Schema(
     }
 )
 
+REAUTH_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_USERNAME): cv.string,
+        vol.Required(CONF_PASSWORD): cv.string,
+    }
+)
 
-async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
+
+def update_interval_for_entry(entry: ConfigEntry) -> int:
+    """Use the configured interval, including entries saved during initial setup."""
+    interval = entry.options.get(
+        CONF_UPDATE_INTERVAL,
+        entry.data.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
+    )
+    return max(1, int(interval))
+
+
+async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate that the user input allows us to connect to LK Systems."""
     async with LKSystemsManager(data[CONF_USERNAME], data[CONF_PASSWORD]) as lk_inst:
         if not await lk_inst.login():
@@ -47,68 +59,100 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for LK Systems."""
 
     VERSION = 1
+    MINOR_VERSION = 2
+    
+    # Store entry_id for reauth
+    _entry_id = None
 
-    async def async_step_reauth(self, entry_data):
-        """Handle reauth upon an authentication error."""
-        return await self.async_step_reauth_confirm()
+    async def async_step_reauth(self, user_input=None):
+        """Handle reauth when authentication fails."""
+        # Store entry ID from context
+        if self.context.get("entry_id"):
+            self._entry_id = self.context["entry_id"]
+            
+        # Get existing entry
+        entry = None
+        if self._entry_id:
+            entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        
+        if user_input is None:
+            # Show initial form with existing username
+            default_username = ""
+            if entry and entry.data.get(CONF_USERNAME):
+                default_username = entry.data.get(CONF_USERNAME)
+                
+            return self.async_show_form(
+                step_id="reauth",
+                data_schema=vol.Schema(
+                    {
+                        vol.Required(CONF_USERNAME, default=default_username): cv.string,
+                        vol.Required(CONF_PASSWORD): cv.string,
+                    }
+                ),
+                description_placeholders={"reason": "Authentication failed"},
+            )
 
-    async def async_step_reauth_confirm(self, user_input=None):
-        """Confirm reauth by re-entering the password for the existing account.
+        # Validate the credentials
+        error_key = None
+        try:
+            await validate_input(self.hass, user_input)
+        except InvalidAuth:
+            error_key = "invalid_auth"
+        except RateLimited:
+            error_key = "rate_limited"
+        except Exception:
+            error_key = "unknown"
 
-        The username/account is fixed: reauth only refreshes the password for
-        the entry being reauthenticated, so it can never be silently repointed
-        to a different LK Systems account.
-        """
-        reauth_entry = self._get_reauth_entry()
-        errors: dict[str, str] = {}
+        if error_key:
+            return self.async_show_form(
+                step_id="reauth",
+                data_schema=REAUTH_SCHEMA,
+                errors={"base": error_key},
+            )
 
-        if user_input is not None:
-            credentials = {
-                CONF_USERNAME: reauth_entry.data.get(CONF_USERNAME, ""),
-                CONF_PASSWORD: user_input[CONF_PASSWORD],
-            }
-            try:
-                await validate_input(self.hass, credentials)
-            except InvalidAuth:
-                errors["base"] = "invalid_auth"
-            except Exception:
-                _LOGGER.exception("Unexpected error during reauth")
-                errors["base"] = "unknown"
-            else:
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data_updates={CONF_PASSWORD: user_input[CONF_PASSWORD]},
+        # Update entry with new credentials
+        if self._entry_id:
+            entry = self.hass.config_entries.async_get_entry(self._entry_id)
+            if entry:
+                # Create updated data
+                entry_data = {
+                    **entry.data,
+                    CONF_USERNAME: user_input[CONF_USERNAME],
+                    CONF_PASSWORD: user_input[CONF_PASSWORD],
+                }
+                
+                # Update the entry
+                self.hass.config_entries.async_update_entry(entry, data=entry_data)
+                
+                # Reload the config entry to apply new credentials
+                self.hass.async_create_task(
+                    self.hass.config_entries.async_reload(self._entry_id)
                 )
-
-        return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): cv.string}),
-            errors=errors,
-            description_placeholders={
-                "username": reauth_entry.data.get(CONF_USERNAME, "")
-            },
-        )
+                
+                return self.async_abort(reason="reauth_successful")
+                
+        return self.async_abort(reason="reauth_failed")
 
     async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
-        if user_input is not None:
-            # Check if we already have an entry for this username
-            existing_entries = self._async_current_entries()
-            for entry in existing_entries:
-                if entry.data.get(CONF_USERNAME) == user_input[CONF_USERNAME]:
-                    return self.async_abort(reason="already_configured")
+        """Handle the initial step.
 
-            # Credentials are not validated here: the LK cloud client collapses
-            # connectivity errors and auth failures into the same result, so
-            # validating at setup would block onboarding during a transient
-            # outage with a misleading "invalid auth" error. A wrong password
-            # instead surfaces via the reauth flow on the first refresh.
+        This integration only supports one config entry at a time - Home
+        Assistant's own flow manager rejects a second attempt (for this
+        username or any other) before this step ever runs, so there's no
+        duplicate-entry check to make here.
+        """
+        errors = {}
+
+        if user_input is not None:
+            # Store data and create entry
             return self.async_create_entry(
                 title=f"LK Systems ({user_input[CONF_USERNAME]})",
                 data=user_input,
             )
 
-        return self.async_show_form(step_id="user", data_schema=USER_SCHEMA)
+        return self.async_show_form(
+            step_id="user", data_schema=USER_SCHEMA, errors=errors
+        )
 
     @staticmethod
     @callback
@@ -116,8 +160,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         config_entry: ConfigEntry,
     ) -> OptionsFlow:
         """Create the options flow."""
-        # Modern HA injects config_entry on the OptionsFlow automatically;
-        # the handler must be constructed with no arguments.
         return OptionsFlowHandler()
 
 
@@ -129,20 +171,7 @@ class OptionsFlowHandler(OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
-        # Pre-fill using the same precedence the coordinator reads
-        # (options -> initial setup data -> default), so opening and submitting
-        # the form does not silently overwrite an interval chosen at setup.
-        update_interval = max(
-            1,
-            int(
-                self.config_entry.options.get(
-                    CONF_UPDATE_INTERVAL,
-                    self.config_entry.data.get(
-                        CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL
-                    ),
-                )
-            ),
-        )
+        update_interval = update_interval_for_entry(self.config_entry)
 
         return self.async_show_form(
             step_id="init",
@@ -159,6 +188,3 @@ class OptionsFlowHandler(OptionsFlow):
 class CannotConnect(HomeAssistantError):
     """Error to indicate we cannot connect."""
 
-
-class InvalidAuth(HomeAssistantError):
-    """Error to indicate there is invalid auth."""

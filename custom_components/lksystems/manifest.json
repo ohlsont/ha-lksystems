@@ -1,19 +1,19 @@
 {
   "domain": "lksystems",
   "name": "LK Systems",
+  "after_dependencies": ["logbook"],
   "codeowners": [
     "@angoyd"
   ],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/angoyd/ha-lksystems#readme",
-  "homeassistant": "2025.1.1",
   "homekit": {},
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/angoyd/ha-lksystems/issues",
-  "requirements": ["aiohttp>=3.9.1"],
+  "requirements": [],
+  "single_config_entry": true,
   "ssdp": [],
-  "version": "0.3.2-alpha",
+  "version": "1.1.0",
   "zeroconf": []
 }
-

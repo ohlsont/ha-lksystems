@@ -1,5 +1,4 @@
 """Docstring."""
-
 SENSOR = "SENSOR"
 
 
